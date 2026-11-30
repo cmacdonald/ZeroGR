@@ -11,9 +11,9 @@ https://pyterrier.readthedocs.io/en/stable/extending/indexer_retrieval.html and
   a :class:`ZeroGRIndex`.
 
 * :class:`ZeroGRIndex` -- a ``pt.Artifact`` (a handle to the index on disk,
-  **not** a transformer).  It exposes the already-created
-  :class:`zero_gr_retriever.ZeroGRRetriever` transformer via the factory
-  method :meth:`ZeroGRIndex.retriever`.
+  **not** a transformer).  It exposes the model-based generative retriever
+  (the model + ``newTree``, as in ``genir.py``) via the factory method
+  :meth:`ZeroGRIndex.generative_retriever`.
 
 An index is a *directory* containing:
 
@@ -39,13 +39,14 @@ Typical usage
     # docs_iter yields one dict per document: {'docno': <str>, 'gist': <generated DocID>}
     index = indexer.index(docs_iter)         # writes the index directory
 
-    retriever = index.retriever()            # the already-created ZeroGRRetriever
-    results   = retriever(pt.new.queries("..."))
+    # model-based generative retrieval (the model + newTree, as in genir.py):
+    gen_retriever = index.generative_retriever(model_name="meta-llama/Llama-3.2-1B-Instruct")
+    results       = gen_retriever(pt.new.queries("..."))
 
     # later, in another process:
     from zero_gr_index import ZeroGRIndex
     index = ZeroGRIndex.load("index/zerogr_arguana")
-    results = index.retriever()(topics)
+    results = index.generative_retriever(model_name="...")(topics)
 
 Because ``ZeroGRIndex`` is a ``pt.Artifact`` it can be packaged and shared with
 ``index.build_package()`` / ``index.to_hf()`` / ``index.to_zenodo()``.
@@ -60,7 +61,6 @@ import pandas as pd
 import pyterrier as pt
 
 from file_io import read_jsonl, write_jsonl
-from zero_gr_retriever import ZeroGRRetriever
 
 
 class ZeroGRIndex(pt.Artifact):
@@ -68,8 +68,9 @@ class ZeroGRIndex(pt.Artifact):
 
     This is a ``pt.Artifact``: a handle to index data on disk, and a *factory*
     for the transformer that uses it.  It is deliberately **not** a
-    ``pt.Transformer`` -- call :meth:`retriever` to get the (cached)
-    :class:`ZeroGRRetriever`, then use that in pipelines.
+    ``pt.Transformer`` -- call :meth:`generative_retriever` to build the
+    model-based generative retriever (the model + ``newTree``, as in
+    ``genir.py``), then use that in pipelines.
 
     The index directory contains:
 
@@ -95,7 +96,6 @@ class ZeroGRIndex(pt.Artifact):
         super().__init__(path)
         self.index_path = Path(path)
         self._meta: Optional[Dict[str, Any]] = None
-        self._transformer: Optional[ZeroGRRetriever] = None
 
     # -- lazy accessors -------------------------------------------------------
     @property
@@ -187,22 +187,40 @@ class ZeroGRIndex(pt.Artifact):
         return cls(path)
 
     # -- factory ---------------------------------------------------------------
-    def retriever(self) -> ZeroGRRetriever:
-        """Return the :class:`ZeroGRRetriever` transformer for this index.
+    def generative_retriever(self, model_name: Optional[str] = None, model: Any = None, **kwargs):
+        """Return a :class:`zero_gr_generate.ZeroGRGenerativeRetriever` for this index.
 
-        Built (lazily, on first call) from ``gist_ids.jsonl`` and the metadata
-        in ``pt_meta.json``; the same transformer instance is returned on every
-        subsequent call.
+        Builds the model-based generative retriever: the model decodes a DocID
+        per topic, constrained by the ``newTree`` trie built from this index's
+        gists (the same constrained decoding as ``genir.py::generate``). A new
+        transformer (and model) is created on every call; keep a reference to
+        reuse it.
+
+        Args:
+            model_name: The *retrieval* model checkpoint (Hugging Face name or
+                local path). It may differ from the DocID tokenizer, which is
+                always taken from this index's metadata (``pt_meta.json``). If
+                ``None``, zero-shot retrieval with the tokenizer's checkpoint
+                is used.
+            model: A pre-loaded model, instead of loading from ``model_name``.
+            kwargs: Any further arguments for the transformer's constructor
+                (e.g. ``num_samples``, ``num_beams``, ``rerank``, ``device``).
+
+        Returns:
+            A :class:`zero_gr_generate.ZeroGRGenerativeRetriever`.
         """
-        if self._transformer is None:
-            m = self.meta
-            self._transformer = ZeroGRRetriever(
-                doc_ids=read_jsonl(str(self.gist_path)),
-                model_name=m.get("model_name", "gpt2"),
-                start_id=m.get("start_id"),
-                end_id=m.get("end_id"),
-            )
-        return self._transformer
+        from zero_gr_generate import ZeroGRGenerativeRetriever
+
+        m = self.meta
+        return ZeroGRGenerativeRetriever(
+            index=self,
+            model_name=model_name,
+            tokenizer_name=m.get("model_name"),
+            model=model,
+            start_id=m.get("start_id"),
+            end_id=m.get("end_id"),
+            **kwargs,
+        )
 
     # -- corpus access -----------------------------------------------------------
     def get_corpus_iter(self) -> Iterable[Dict[str, str]]:
@@ -313,7 +331,13 @@ if __name__ == "__main__":
                         help="stand-in for the DocID generator's output (id -> gist)")
     parser.add_argument("--index-path", default=None,
                         help="index directory to create (default: a temp dir)")
-    parser.add_argument("--model", default="meta-llama/Llama-3.2-1B-Instruct")
+    parser.add_argument("--model", default="meta-llama/Llama-3.2-1B-Instruct",
+                        help="tokenizer that created the DocIDs (index metadata)")
+    parser.add_argument("--retrieval-model", default=None,
+                        help="if set, also run the model-based generative retriever on --queries")
+    parser.add_argument("--queries", default="dataset/MAIR-Queries/ArguAna/queries.jsonl")
+    parser.add_argument("--num-queries", type=int, default=2)
+    parser.add_argument("--num-samples", type=int, default=8)
     args = parser.parse_args()
 
     # Llama special tokens, matching genir.py::eval (model_type == "Llama").
@@ -330,22 +354,18 @@ if __name__ == "__main__":
     print("contents of", index.index_path, "->", sorted(os.listdir(index.index_path)))
     print("meta:", index.meta)
 
-    # Factory method returns the already-created transformer (cached instance).
-    retriever = index.retriever()
-    print("retriever() ->", type(retriever).__name__,
-          "| cached:", index.retriever() is retriever)
-
-    # Use the retriever on a couple of generated DocIDs.
-    sample = generated[:3]
-    topics = pd.DataFrame([{"qid": f"q{i}", "query": d["gist"]} for i, d in enumerate(sample)])
-    print("\n=== resolve generated DocIDs via index.retriever() ===")
-    print(retriever(topics).to_string(index=False))
-
     # Reload from disk via the artifact load path, and confirm the package files.
     reloaded = ZeroGRIndex.load(index.path)
     print("\nreloaded via ZeroGRIndex.load:", reloaded)
-    print("reloaded resolves sample[0] ->",
-          reloaded.retriever().retrieve(sample[0]["gist"]))
     print("package files:", [rel for rel, _ in index._package_files()])
     print("artifact type/format:",
           pt.inspect.artifact_type_format(type(reloaded)))
+
+    # Optional: run the model-based generative retriever (loads the model).
+    if args.retrieval_model:
+        queries = read_jsonl(args.queries)[: args.num_queries]
+        gen_retriever = reloaded.generative_retriever(
+            model_name=args.retrieval_model, num_samples=args.num_samples, verbose=True)
+        topics = pd.DataFrame([{"qid": str(q["qid"]), "query": q["query"]} for q in queries])
+        print("\n=== generative retrieval (model + newTree) ===")
+        print(gen_retriever(topics).head(5 * len(queries)).to_string(index=False))

@@ -137,8 +137,9 @@ class _ZeroGRDocIDBase(pt.Transformer):
             checkpoint = local if os.path.exists(local) else 'luxinyayaya/ZeroGR-DocID-Generator'
         self.checkpoint = checkpoint
         # token IDs delimiting the generated DocIDs (see the START_ID / END_ID class attributes);
-        # expose them so the consuming ZeroGRIndexer / ZeroGRRetriever can be built with the
-        # matching IDs: ZeroGRIndexer(..., start_id=gen.start_id, end_id=gen.end_id)
+        # expose them so the consuming ZeroGRIndexer / ZeroGRGenerativeRetriever
+        # can be built with the matching IDs:
+        # ZeroGRIndexer(..., start_id=gen.start_id, end_id=gen.end_id)
         self.start_id = list(self.START_ID)
         self.end_id = self.END_ID
         self.num_samples = num_samples
@@ -453,9 +454,5 @@ if __name__ == "__main__":
     index = pipeline.index(iter(corpus.to_dict("records")))
     print(f"\nindex: {index}")
     print("saved ->", index.gist_path)
-
-    # the index's retriever resolves the generated DocIDs back to their docnos
-    retriever = index.retriever()
-    topics = pd.DataFrame({"qid": out["docno"].astype(str), "query": out["gist"]})
-    print("\n=== resolve generated DocIDs via index.retriever() ===")
-    print(retriever(topics).to_string(index=False))
+    print("next: build a retriever with index.generative_retriever(model_name=...) "
+          "and run it on your topics (see zero_gr_generate.py)")
